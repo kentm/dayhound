@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dayhound
+Comment=View calendars from GNOME Online Accounts
+Exec=dayhound
+Icon=io.github.dayhound.Calendar
+Terminal=false
+Categories=Office;Calendar;
+StartupNotify=true
