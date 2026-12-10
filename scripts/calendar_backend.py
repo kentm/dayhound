@@ -245,6 +245,31 @@ def google_attendee(person):
     }
 
 
+def google_invitee(item, identity, primary):
+    if not primary or item.get("status") == "cancelled":
+        return None
+    guests = item.get("attendees") or []
+    # Google's "self" identifies the calendar copy, including an invited alias.
+    matches = [p for p in guests if p.get("self")] or [
+        p for p in guests if identity and (p.get("email") or "").casefold() == identity.casefold()
+    ]
+    organizer = item.get("organizer") or {}
+    if len(matches) == 1:
+        person = matches[0]
+        address = person.get("email")
+        if (address and not person.get("organizer") and not person.get("resource")
+                and not organizer.get("self")
+                and address.casefold() != (organizer.get("email") or "").casefold()):
+            return person
+    return None
+
+
+def google_owned(calendar, account):
+    identities = {value.casefold() for key in ("identity", "label") if (value := account.get(key))}
+    return (calendar.get("accessRole") == "owner" and not calendar.get("deleted")
+            and (bool(calendar.get("primary")) or (calendar.get("dataOwner") or "").casefold() in identities))
+
+
 def google_event(item, fallback_zone, identity="", primary=False):
     if item.get("status") == "cancelled":
         return None
@@ -269,9 +294,14 @@ def google_event(item, fallback_zone, identity="", primary=False):
     )
     guests = item.get("attendees") or []
     organizer = item.get("organizer")
+    invitee = google_invitee(item, identity, primary)
+    editable = (item.get("etag") and not item.get("locked") and not item.get("recurrence")
+                and item.get("eventType", "default") in {"default", "focusTime", "outOfOffice"}
+                and ((organizer or {}).get("self") or (invitee and item.get("guestsCanModify"))))
     return dict(
         timing,
         id=item.get("id"),
+        edit={"etag": item["etag"], "occurrence": bool(item.get("recurringEventId"))} if editable else None,
         title=item.get("summary") or "(Untitled event)",
         location=item.get("location") or "",
         description=google_description(item.get("description")),
@@ -281,6 +311,7 @@ def google_event(item, fallback_zone, identity="", primary=False):
             dict(google_attendee(organizer), organizer=True) if organizer else None,
         ),
         attendees_omitted=bool(item.get("attendeesOmitted")),
+        invitation={"email": invitee["email"], "recurrence_id": item.get("recurringEventId")} if invitee else None,
         declined=any(
             person.get("responseStatus") == "declined"
             and (
@@ -308,9 +339,10 @@ def google_calendar_events(calendar, item, token, identity, request, pacer):
                 "timeZone": "UTC",
                 "maxResults": 250,
                 "fields": (
-                    "nextPageToken,items(id,summary,start,end,status,location,description,hangoutLink,"
-                    "conferenceData(entryPoints(entryPointType,uri)),organizer(email,displayName),"
-                    "attendees(email,displayName,self,responseStatus,organizer,optional),attendeesOmitted)"
+                    "nextPageToken,items(id,etag,recurrence,recurringEventId,locked,guestsCanModify,eventType,"
+                    "summary,start,end,status,location,description,hangoutLink,"
+                    "conferenceData(entryPoints(entryPointType,uri)),organizer(email,displayName,self),"
+                    "attendees(email,displayName,self,responseStatus,organizer,optional,resource),attendeesOmitted)"
                 ),
             },
             token, pacer,
@@ -352,7 +384,7 @@ def sync_google(account, result, request, pacer=None):
                 "minAccessRole": "reader",
                 "showHidden": "true",
                 "maxResults": 250,
-                "fields": "nextPageToken,items(id,summary,summaryOverride,backgroundColor,hidden,selected,timeZone,primary,accessRole)",
+                "fields": "nextPageToken,items(id,summary,summaryOverride,backgroundColor,hidden,selected,timeZone,primary,accessRole,dataOwner)",
             },
             token, pacer,
         ))
@@ -377,6 +409,7 @@ def sync_google(account, result, request, pacer=None):
                 request,
             )
             calendar["writable"] = item.get("accessRole") in {"writer", "writerWithoutPrivateAccess", "owner"}
+            calendar["owned"] = google_owned(item, account)
             result["calendars"].append(calendar)
             if calendar["enabled"]:
                 future = pool.submit(
@@ -490,7 +523,7 @@ def ical_attendees(component, ical):
     return include_organizer(attendees, host)
 
 
-def ical_event(component, start, end, ical):
+def ical_event(component, start, end, ical, identity=""):
     if component.get_status() == ical.PropertyStatus.CANCELLED:
         return None
     if start.is_date():
@@ -502,6 +535,16 @@ def ical_event(component, start, end, ical):
         first = start.as_timet_with_zone(start.get_timezone())
         last = end.as_timet_with_zone(end.get_timezone())
         timing = {"kind": "timed", "start": first, "end": max(first, last)}
+    attendees = ical_attendees(component, ical)
+    mine = [a for a in attendees if identity and a["email"].casefold() == identity.casefold()]
+    invitation = None
+    if len(mine) == 1 and not mine[0]["organizer"] and any(a["organizer"] for a in attendees):
+        rid = component.get_first_property(ical.PropertyKind.RECURRENCEID_PROPERTY)
+        # Never offer an occurrence-level action on an unexpanded series master.
+        if rid or not any(component.get_first_property(kind) for kind in
+                          (ical.PropertyKind.RRULE_PROPERTY, ical.PropertyKind.RDATE_PROPERTY)):
+            invitation = {"email": mine[0]["email"], "recurrence_id": rid.get_value_as_string() if rid else None,
+                          "instance_start": start.as_timet_with_zone(start.get_timezone())}
     return dict(
         timing,
         id=component.get_uid() or None,
@@ -509,16 +552,29 @@ def ical_event(component, start, end, ical):
         location=component.get_location() or "",
         description=component.get_description() or "",
         meeting=ical_meeting(component, ical),
-        attendees=ical_attendees(component, ical),
+        attendees=attendees,
         attendees_omitted=False,
-        declined=False,
+        invitation=invitation,
+        declined=bool(mine and mine[0]["response"] == "declined"),
     )
 
 
-def eds_calendar_events(calendar, source, ecal, ical, request):
+def eds_reply_identity(client, ecal, account):
+    if client.is_readonly() or not client.check_save_schedules():
+        return ""
+    try:
+        ok, address = client.get_backend_property_sync(ecal.BACKEND_PROPERTY_CAL_EMAIL_ADDRESS, None)
+    except Exception:
+        return ""
+    identities = {str(account.get(key) or "").casefold() for key in ("identity", "label")}
+    return address if ok and address and address.casefold() in identities else ""
+
+
+def eds_calendar_events(calendar, source, ecal, ical, request, account):
     try:
         client = ecal.Client.connect_sync(source, ecal.ClientSourceType.EVENTS, 8, None)
         calendar["writable"] = not client.is_readonly()
+        identity = eds_reply_identity(client, ecal, account)
         # Only floating times use the primary display zone. TZID and UTC times
         # keep the zone resolved by Evolution when it expands the occurrence.
         zone = ical.Timezone.get_builtin_timezone(request["zone"]) or ical.Timezone.get_utc_timezone()
@@ -528,7 +584,7 @@ def eds_calendar_events(calendar, source, ecal, ical, request):
         def instance(component, start, end, *_):
             nonlocal skipped
             try:
-                event = ical_event(component, start, end, ical)
+                event = ical_event(component, start, end, ical, identity)
                 if event is not None:
                     calendar["events"].append(event)
             except (TypeError, ValueError, OverflowError):
@@ -543,7 +599,7 @@ def eds_calendar_events(calendar, source, ecal, ical, request):
         calendar["retain_cached"] = True
 
 
-def sync_eds(results, request):
+def sync_eds(results, request, accounts):
     if not results:
         return
     try:
@@ -565,7 +621,7 @@ def sync_eds(results, request):
         )
         results[account_id]["calendars"].append(calendar)
         if calendar["enabled"]:
-            eds_calendar_events(calendar, source, ecal, ical, request)
+            eds_calendar_events(calendar, source, ecal, ical, request, accounts[account_id])
     for result in results.values():
         if not result["calendars"]:
             result["error"] = "No calendars were exposed through Evolution Data Server."
@@ -582,7 +638,8 @@ def sync(request):
     pacer = GooglePacer()
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(sync_google, account, results[account["id"]], request, pacer) for account in google]
-        sync_eds({account["id"]: results[account["id"]] for account in accounts if account not in google}, request)
+        others = {account["id"]: account for account in accounts if account not in google}
+        sync_eds({key: results[key] for key in others}, request, others)
         for job in jobs:
             job.result()
     return {
@@ -616,6 +673,43 @@ def google_create(token, calendar, request, pacer):
     return google_event(item, "UTC")
 
 
+def google_update(account, calendar_id, request, pacer):
+    headers = {"Authorization": "Bearer " + google_token(account["object"]), "Accept": "application/json"}
+    key = quote(calendar_id, safe="")
+    calendar = pacer.request(Request(GOOGLE_API + "users/me/calendarList/" + key, headers=headers))
+    if calendar.get("id") != calendar_id or not google_owned(calendar, account):
+        raise ValueError("This account no longer owns the calendar. Refresh the calendar.")
+    path = GOOGLE_API + "calendars/" + key + "/events/" + quote(request["id"], safe="")
+    item = pacer.request(Request(path, headers=headers))
+    context = (calendar.get("timeZone") or "UTC", account["identity"], calendar.get("primary", False))
+    current = google_event(item, *context)
+    if (not current or current["id"] != request["id"] or not current["edit"]
+            or current["kind"] != request["kind"]
+            or current["edit"]["occurrence"] != request["edit"]["occurrence"]):
+        raise ValueError("This event is no longer editable. Refresh and reopen it.")
+
+    # Omit unchanged fields, including rich HTML notes and the original time zones.
+    changes = {}
+    for field, prop in (("title", "summary"), ("description", "description"), ("location", "location")):
+        if request[field] != current[field]:
+            changes[prop] = escape(request[field], quote=False) if field == "description" else request[field]
+    for field in ("start", "end"):
+        if request[field] != current[field]:
+            changes[field] = ({"date": request[field]} if current["kind"] == "all_day" else
+                              dict(item[field], dateTime=utc_string(request[field])))
+    if not changes:
+        return current
+    if current["edit"]["etag"] != request["edit"]["etag"]:
+        raise ValueError("This event changed after you opened it. Refresh and reopen it before editing.")
+    updated = pacer.request(Request(
+        path + "?sendUpdates=all", method="PATCH", data=json.dumps(changes).encode(),
+        headers={**headers, "Content-Type": "application/json", "If-Match": current["edit"]["etag"]},
+    ))
+    if updated.get("id") != current["id"]:
+        raise ValueError("Google Calendar didn’t confirm the edit. Refresh to check it.")
+    return google_event(updated, *context)
+
+
 def check_replayed_event(saved, request):
     if saved is None or any(
         saved[key] != request[key] for key in ("start", "end", "title", "location")
@@ -624,9 +718,7 @@ def check_replayed_event(saved, request):
     return saved
 
 
-def eds_create(account_id, calendar, request):
-    from gi.repository import GLib
-
+def eds_destination(account_id, calendar):
     registry, eds, ecal, ical = eds_registry()
     source = registry.ref_source(calendar)
     if (not source or not registry.check_enabled(source)
@@ -634,6 +726,13 @@ def eds_create(account_id, calendar, request):
             or source_account(registry, source, eds.SOURCE_EXTENSION_GOA) != account_id):
         raise ValueError("This calendar is no longer available.")
     client = ecal.Client.connect_sync(source, ecal.ClientSourceType.EVENTS, 8, None)
+    return client, ecal, ical
+
+
+def eds_create(account_id, calendar, request):
+    from gi.repository import GLib
+
+    client, ecal, ical = eds_destination(account_id, calendar)
     if client.is_readonly():
         raise ValueError("You don’t have permission to create events on this calendar.")
 
@@ -664,13 +763,109 @@ def eds_create(account_id, calendar, request):
     return ical_event(component, component.get_dtstart(), component.get_dtend(), ical)
 
 
-def create_event(request):
+def google_respond(account, request, pacer):
+    # Always write to the authenticated user's primary copy. On a shared copy
+    # even a self-marked attendee can represent somebody else.
+    path = GOOGLE_API + "calendars/primary/events/" + quote(request["id"], safe="")
+    headers = {"Authorization": "Bearer " + google_token(account["object"]), "Accept": "application/json"}
+    current = pacer.request(Request(path, headers=headers))
+    invitation = request["invitation"]
+    person = google_invitee(current, account["identity"], True)
+    if (not person or current.get("recurrence") or current.get("id") != request["id"]
+            or current.get("recurringEventId") != invitation.get("recurrence_id")
+            or person["email"].casefold() != invitation["email"].casefold()):
+        raise ValueError("This invitation has changed. Refresh the calendar and reopen it.")
+    response = request["response"]
+    if person.get("responseStatus") == response:
+        return
+    payload = {"attendeesOmitted": True, "attendees": [{"email": person["email"], "responseStatus": response}]}
+    updated = pacer.request(Request(
+        path + "?sendUpdates=all", method="PATCH", data=json.dumps(payload).encode(),
+        headers={**headers, "Content-Type": "application/json", "If-Match": current["etag"]},
+    ))
+    confirmed = google_invitee(updated, account["identity"], True)
+    if (not confirmed or confirmed["email"].casefold() != person["email"].casefold()
+            or confirmed.get("responseStatus") != response or updated.get("id") != request["id"]):
+        raise ValueError("Google Calendar didn’t confirm your response. Refresh to check it.")
+
+
+def eds_respond(account, calendar, request):
+    client, ecal, ical = eds_destination(account["id"], calendar)
+    invitation = request["invitation"]
+    identity = eds_reply_identity(client, ecal, account)
+    if not identity or identity.casefold() != invitation["email"].casefold():
+        raise ValueError("This calendar can’t send invitation responses for this account.")
+    uid = request["id"]
+    rid = invitation.get("recurrence_id")
+    if rid:
+        anchor = invitation["instance_start"]
+        component = None
+
+        def occurrence(candidate, _start, _end, *_):
+            nonlocal component
+            prop = candidate.get_first_property(ical.PropertyKind.RECURRENCEID_PROPERTY)
+            if prop and prop.get_value_as_string() == rid:
+                component = candidate.clone()
+                return False
+            return True
+
+        client.generate_instances_for_uid_sync(uid, anchor - 86400, anchor + 86400, None, occurrence)
+    else:
+        ok, component = client.get_object_sync(uid, None, None)
+        if not ok:
+            component = None
+    if not component or component.get_uid() != uid:
+        raise ValueError("This invitation is no longer available. Refresh the calendar.")
+    event = ical_event(component, component.get_dtstart(), component.get_dtend(), ical, identity)
+    target = event and event["invitation"]
+    if not target or target["recurrence_id"] != rid:
+        raise ValueError("This invitation has changed. Refresh the calendar and reopen it.")
+    kind = ical.PropertyKind.ATTENDEE_PROPERTY
+    prop = component.get_first_property(kind)
+    while prop:
+        attendee = ical_attendee(prop, prop.get_attendee(), False, ical)
+        if attendee["email"].casefold() == identity.casefold():
+            if attendee["response"] == request["response"]:
+                return
+            status = getattr(ical.ParameterPartstat, request["response"].upper())
+            prop.set_parameter(ical.Parameter.new_partstat(status))
+            break
+        prop = component.get_next_property(kind)
+    else:
+        raise ValueError("Your attendee entry is no longer on this invitation.")
+    if rid:
+        rid_prop = component.get_first_property(ical.PropertyKind.RECURRENCEID_PROPERTY)
+        rid_prop.remove_parameter_by_kind(ical.ParameterKind.RANGE_PARAMETER)
+        for kind in (ical.PropertyKind.RRULE_PROPERTY, ical.PropertyKind.RDATE_PROPERTY,
+                     ical.PropertyKind.EXDATE_PROPERTY, ical.PropertyKind.EXRULE_PROPERTY):
+            while rule := component.get_first_property(kind):
+                component.remove_property(rule)
+    reply = ical.Component.new_vcalendar()
+    reply.set_method(ical.PropertyMethod.REPLY)
+    reply.add_component(component)
+    if not client.receive_objects_sync(reply, ecal.OperationFlags.CONFLICT_FAIL, None):
+        raise ValueError("The calendar didn’t confirm your response. Refresh to check it.")
+
+
+def write_event(request):
     pacer = GooglePacer()
+    responding = request["operation"] == "respond"
+    editing = request["operation"] == "update"
     try:
-        if not request["title"].strip() or request["end"] <= request["start"]:
-            raise ValueError("Enter a title and an end time after the start time.")
-        if not re.fullmatch(r"[0-9a-f]{32}", request["id"]):
-            raise ValueError("Invalid event identifier.")
+        if responding:
+            if not request["id"] or request["response"] not in {"accepted", "declined", "tentative"}:
+                raise ValueError("Invalid invitation response.")
+        else:
+            if editing and (not request.get("id") or not (request.get("edit") or {}).get("etag")):
+                raise ValueError("Refresh and reopen this event before editing.")
+            if editing and request.get("kind") == "all_day":
+                begin, end = (date.fromisoformat(request[key]) for key in ("start", "end"))
+            else:
+                begin, end = request["start"], request["end"]
+            if not request["title"].strip() or end <= begin:
+                raise ValueError("Enter a title and an end time after the start time.")
+            if not editing and not re.fullmatch(r"[0-9a-f]{32}", request["id"]):
+                raise ValueError("Invalid event identifier.")
         _client, accounts = goa_accounts()
         account = next((account for account in accounts if account["id"] == request["account"]), None)
         if account is None:
@@ -679,8 +874,17 @@ def create_event(request):
         prefix = f'google:{account["id"]}:'
         if account["provider"] == "google" and key.startswith(prefix):
             calendar = key[len(prefix):]
-            saved = google_create(google_token(account["object"]), calendar, request, pacer)
+            if responding:
+                google_respond(account, request, pacer)
+                return {"response": request["response"]}
+            saved = (google_update(account, calendar, request, pacer) if editing else
+                     google_create(google_token(account["object"]), calendar, request, pacer))
         elif account["provider"] != "google" and key.startswith("eds:"):
+            if editing:
+                raise ValueError("This calendar provider does not report calendar ownership to Dayhound.")
+            if responding:
+                eds_respond(account, key[4:], request)
+                return {"response": request["response"]}
             saved = eds_create(account["id"], key[4:], request)
         else:
             raise ValueError("This calendar is no longer available.")
@@ -690,8 +894,8 @@ def create_event(request):
     except HTTPError as error:
         if error.code in {401, 403} and not getattr(error, "temporary", False):
             message = "Google Calendar denied the save. Check calendar permissions or reconnect the account."
-        elif error.code in {404, 410}:
-            message = "This calendar is no longer available."
+        elif error.code in {404, 410, 412}:
+            message = "The event or calendar has changed. Refresh and try again."
         else:
             message = "Google Calendar couldn’t confirm the save. Retry to check it."
         return {"error": message, "retry_after": pacer.retry_after()}
@@ -703,8 +907,8 @@ def create_event(request):
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
-    if request.get("operation") == "create":
-        result = create_event(request)
+    if request.get("operation") in {"create", "respond", "update"}:
+        result = write_event(request)
     else:
         try:
             result = sync(request)

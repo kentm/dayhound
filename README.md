@@ -56,6 +56,12 @@ script to install an existing debug build.
   daylight-saving transitions follow the selected zones. The secondary ruler
   shows a relative day marker such as `−1d` when its date differs from the column's
   date. All-day events keep the original calendar dates and use an exclusive end date.
+- Open an event on a Google calendar you own and choose **Edit** to change its
+  title, location, description, or dates and times. For all-day events, **Last day**
+  includes that date. Edits to a recurring event apply to the occurrence you opened.
+  Google Calendar notifies guests when you save changes to a meeting. For incoming
+  invitations, editing requires permission from the organizer. Evolution Data
+  Server calendars do not expose a verified calendar owner in Dayhound.
 - The current-time line redraws at the start of each minute while the
   timeline is visible and catches up when the session unlocks or resumes.
   Opening or refocusing Dayhound centers the line when today is in view.
@@ -64,6 +70,12 @@ script to install an existing debug build.
   in the conference details, location, and description.
 - The event dialog also shows the attendees supplied by the calendar provider,
   including the organizer, optional guests, and RSVP status when available.
+- Open a meeting invitation and choose **Accept**, **Decline**, or **Maybe**
+  under **Your response**. You can change your answer while the invitation is
+  on your calendar. For a recurring meeting, the answer applies to the occurrence
+  you opened. Replies are available on your primary Google calendar and on
+  writable Evolution calendars that identify your attendee address and handle
+  scheduling. In demo mode, try the controls on **Pacific handoff**.
 
 | Shortcut | Action |
 | --- | --- |

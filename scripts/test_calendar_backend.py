@@ -4,13 +4,111 @@ from datetime import datetime
 from email.message import Message
 from io import BytesIO
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import calendar_backend as backend
 
 
 class GoogleCalendarTests(unittest.TestCase):
+    def test_edit_patches_only_changed_fields_on_the_owned_calendar_occurrence(self):
+        account = {"id": "goa", "provider": "google", "object": object(), "identity": "me@example.invalid"}
+        calendar = {"id": "team@example.invalid", "accessRole": "owner", "dataOwner": "ME@example.invalid"}
+        current = {"id": "instance_20261210", "etag": '"one"', "organizer": {"self": True},
+                   "recurringEventId": "series", "summary": "Meeting", "description": "<b>Notes</b>",
+                   "start": {"dateTime": backend.utc_string(1000), "timeZone": "Australia/Brisbane"},
+                   "end": {"dateTime": backend.utc_string(2000), "timeZone": "Australia/Brisbane"},
+                   "attendees": [{"email": "guest@example.invalid"}], "reminders": {"useDefault": True}}
+        updated = dict(current, summary="Workshop", end=dict(current["end"], dateTime=backend.utc_string(3600)), etag='"two"')
+        request = dict(backend.google_event(current, "UTC"), operation="update", account="goa",
+                       calendar="google:goa:team@example.invalid", title="Workshop", end=3600)
+        with (patch.object(backend, "goa_accounts", return_value=(None, [account])),
+              patch.object(backend, "google_token", return_value="test"),
+              patch.object(backend.GooglePacer, "request", side_effect=[calendar, current, updated]) as send):
+            saved = backend.write_event(request)["event"]
+        self.assertEqual((saved["id"], saved["edit"]["etag"], saved["end"]), (current["id"], '"two"', 3600))
+        ownership, read, write = [call.args[0] for call in send.call_args_list]
+        self.assertTrue(ownership.full_url.endswith("/users/me/calendarList/team%40example.invalid"))
+        self.assertTrue(read.full_url.endswith("/calendars/team%40example.invalid/events/instance_20261210"))
+        self.assertEqual(write.full_url, read.full_url + "?sendUpdates=all")
+        self.assertEqual(write.get_method(), "PATCH")
+        self.assertEqual(write.get_header("If-match"), '"one"')
+        self.assertEqual(json.loads(write.data), {"summary": "Workshop", "end": updated["end"]})
+
+    def test_edit_rechecks_ownership_permissions_and_revision_and_can_retry_an_all_day_save(self):
+        account = {"object": object(), "identity": "me@example.invalid"}
+        calendar = {"id": "mine", "primary": True, "accessRole": "owner"}
+        event = {"id": "date", "etag": '"one"', "organizer": {"self": True}, "summary": "Offsite",
+                 "start": {"date": "2026-12-10"}, "end": {"date": "2026-12-11"}}
+        request = dict(backend.google_event(event, "UTC"), end="2026-12-12")
+        def update(responses):
+            pacer = Mock()
+            pacer.request.side_effect = responses
+            with patch.object(backend, "google_token", return_value="test"):
+                result = backend.google_update(account, "mine", request, pacer)
+            return result, [call.args[0] for call in pacer.request.call_args_list]
+
+        for role in ("reader", "writer", "writerWithoutPrivateAccess"):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "owns"):
+                update([dict(calendar, accessRole=role)])
+        with self.assertRaisesRegex(ValueError, "owns"):
+            update([dict(calendar, primary=False, dataOwner="other@example.invalid")])
+        for change in ({"locked": True}, {"organizer": {"self": False}}, {"recurrence": ["RRULE:FREQ=DAILY"]},
+                       {"status": "cancelled"}, {"etag": '"concurrent"'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                update([calendar, dict(event, **change)])
+        updated = dict(event, end={"date": "2026-12-12"}, etag='"two"')
+        saved, calls = update([calendar, event, updated])
+        self.assertEqual(json.loads(calls[-1].data), {"end": updated["end"]})
+        replay, calls = update([calendar, updated])
+        self.assertEqual(saved, replay)
+        self.assertEqual([call.get_method() for call in calls], ["GET", "GET"])
+
+    def test_rsvp_changes_only_my_attendance_on_the_selected_instance(self):
+        account = {"id": "account", "provider": "google", "identity": "me@example.invalid", "object": object()}
+        alias = "invited-alias@example.invalid"
+        person = {"self": True, "email": alias, "responseStatus": "needsAction"}
+        current = {"id": "instance", "etag": '"original"', "recurringEventId": "series",
+                   "attendees": [{"email": "host@example.invalid", "organizer": True}, person]}
+        for status in ("accepted", "declined", "tentative"):
+            with self.subTest(status=status):
+                request = {"operation": "respond", "calendar": "google:account:me@example.invalid",
+                           "account": "account", "id": "instance", "response": status,
+                           "invitation": {"email": alias, "recurrence_id": "series"}}
+                updated = dict(current, attendees=[dict(person, responseStatus=status)])
+                with (patch.object(backend, "goa_accounts", return_value=(None, [account])),
+                      patch.object(backend, "google_token", return_value="test-token"),
+                      patch.object(backend.GooglePacer, "request", side_effect=[current, updated]) as send):
+                    self.assertEqual(backend.write_event(request), {"response": status})
+                read, write = [call.args[0] for call in send.call_args_list]
+                self.assertTrue(read.full_url.endswith("/calendars/primary/events/instance"))
+                self.assertEqual(write.full_url, read.full_url + "?sendUpdates=all")
+                self.assertEqual(write.get_method(), "PATCH")
+                self.assertEqual(dict((k.lower(), v) for k, v in write.header_items())["if-match"], '"original"')
+                self.assertEqual(json.loads(write.data), {"attendeesOmitted": True, "attendees": [
+                    {"email": alias, "responseStatus": status}]})
+
+    def test_rsvp_revalidates_identity_and_is_idempotent(self):
+        me = "me@example.invalid"
+        person = {"email": me, "self": True, "responseStatus": "accepted"}
+        event = {"id": "one", "attendees": [person]}
+        account = {"object": object(), "identity": me}
+        request = {"id": "one", "response": "accepted", "invitation": {"email": me}}
+        self.assertIsNone(backend.google_invitee(event, me, False))
+        with patch.object(backend, "google_token", return_value="test-token"):
+            for changed in [dict(event, status="cancelled"), dict(event, organizer={"self": True}),
+                            dict(event, attendees=[]), dict(event, attendees=[dict(person, email="other")]),
+                            dict(event, recurrence=["RRULE:FREQ=WEEKLY"])]:
+                pacer = Mock()
+                pacer.request.return_value = changed
+                with self.assertRaises(ValueError):
+                    backend.google_respond(account, request, pacer)
+                self.assertEqual(pacer.request.call_count, 1)
+            pacer = Mock()
+            pacer.request.return_value = event
+            backend.google_respond(account, request, pacer)
+            self.assertEqual(pacer.request.call_count, 1)
+
     def test_create_uses_selected_calendar_utc_times_and_stable_identifier(self):
         draft = {
             "id": "1234567890abcdef1234567890abcdef",
@@ -193,6 +291,52 @@ class GoogleCalendarTests(unittest.TestCase):
 
 
 class EvolutionCalendarTests(unittest.TestCase):
+    def test_reply_preserves_other_guests_and_addresses_only_the_selected_occurrence(self):
+        import gi
+        gi.require_version("ECal", "2.0")
+        gi.require_version("ICalGLib", "4.0")
+        from gi.repository import ECal, ICalGLib as ICal
+
+        me = "guest@example.invalid"
+        for status in ("accepted", "declined", "tentative"):
+            with self.subTest(status=status):
+                date = "20261209T080000Z"
+                component = ICal.Component.new_from_string("\r\n".join([
+                    "BEGIN:VEVENT", "UID:series", "DTSTART:" + date, "DTEND:20261209T090000Z",
+                    "RECURRENCE-ID;RANGE=THISANDFUTURE:" + date, "RRULE:FREQ=WEEKLY",
+                    "ORGANIZER:mailto:host@example.invalid", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:" + me,
+                    "ATTENDEE;PARTSTAT=TENTATIVE:mailto:other@example.invalid", "END:VEVENT", "",
+                ]))
+                client = Mock()
+                client.is_readonly.return_value = False
+                client.check_save_schedules.return_value = True
+                client.get_backend_property_sync.return_value = (True, me)
+                client.generate_instances_for_uid_sync.side_effect = lambda uid, start, end, cancel, cb: cb(
+                    component, component.get_dtstart(), component.get_dtend())
+                event = backend.ical_event(component, component.get_dtstart(), component.get_dtend(), ICal, me)
+                with patch.object(backend, "eds_destination", return_value=(client, ECal, ICal)):
+                    backend.eds_respond({"id": "account", "identity": me}, "calendar",
+                                        {"id": "series", "invitation": event["invitation"], "response": status})
+                envelope, flags, _ = client.receive_objects_sync.call_args.args
+                self.assertEqual(envelope.get_method(), ICal.PropertyMethod.REPLY)
+                saved = envelope.get_first_component(ICal.ComponentKind.VEVENT_COMPONENT)
+                self.assertEqual(saved.get_recurrenceid().as_ical_string(), date)
+                self.assertNotIn("RANGE=", saved.as_ical_string())
+                self.assertNotIn("RRULE", saved.as_ical_string())
+                self.assertTrue(flags & ECal.OperationFlags.CONFLICT_FAIL)
+                self.assertEqual({a["email"]: a["response"] for a in backend.ical_attendees(saved, ICal)},
+                                 {me: status, "host@example.invalid": "", "other@example.invalid": "tentative"})
+
+    def test_calendar_must_handle_scheduling_for_the_connected_identity(self):
+        client = Mock()
+        client.is_readonly.return_value = False
+        client.check_save_schedules.return_value = False
+        account = {"identity": "me@example.invalid"}
+        self.assertFalse(backend.eds_reply_identity(client, Mock(), account))
+        client.check_save_schedules.return_value = True
+        client.get_backend_property_sync.return_value = (True, "someone-else@example.invalid")
+        self.assertFalse(backend.eds_reply_identity(client, Mock(), account))
+
     def test_create_writes_utc_vevent_through_the_selected_eds_source(self):
         import gi
         from types import SimpleNamespace

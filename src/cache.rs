@@ -8,7 +8,7 @@ use std::{
 use gtk::{gio, prelude::*};
 use serde::{Deserialize, Serialize};
 
-use crate::calendar::{Event, Feed, Timing};
+use crate::calendar::{Entry, Event, Feed, Timing};
 
 pub const FRESH_SECONDS: i64 = 600;
 const RETRY_SECONDS: i64 = 120;
@@ -23,6 +23,18 @@ pub struct Range {
 }
 
 impl Range {
+    fn overlaps(&self, timing: &Timing) -> bool {
+        match *timing {
+            Timing::Timed { start, end } => start < self.end && end > self.start,
+            Timing::AllDay { start, end } => {
+                let Some(zone) = glib::TimeZone::from_identifier(Some(&self.zone)) else { return false };
+                let local_date = |stamp| crate::calendar::in_zone(stamp, &zone).map(|dt| crate::calendar::civil_date(&dt));
+                local_date(self.start).zip(local_date(self.end.saturating_sub(1)))
+                    .is_some_and(|(first, last)| start <= last && end > first)
+            }
+        }
+    }
+
     pub fn covers(&self, other: &Self) -> bool {
         self.zone == other.zone && self.start <= other.start && self.end >= other.end
     }
@@ -72,7 +84,8 @@ impl Snapshot {
         let missing = self.feed.accounts.iter().flat_map(|account| &account.calendars)
             .any(|calendar| {
                 visibility.get(&calendar.id).copied().unwrap_or(calendar.enabled)
-                    && (calendar.writable.is_none() || !self.attempted.contains(&calendar.id))
+                    && (calendar.writable.is_none() || !self.attempted.contains(&calendar.id)
+                        || (calendar.id.starts_with("google:") && calendar.owned.is_none()))
             });
         missing || age >= if self.has_errors() { RETRY_SECONDS } else { FRESH_SECONDS }
     }
@@ -165,18 +178,24 @@ impl Cache {
         }
     }
 
-    pub fn add_event(&mut self, account_id: &str, calendar_id: &str, event: &Event) {
-        let Timing::Timed { start, end } = event.timing else { return };
+    pub fn save_event(&mut self, account_id: &str, calendar_id: &str, event: &Event) {
         for snapshot in &mut self.snapshots {
-            if !snapshot.has_coverage || start >= snapshot.range.end || end <= snapshot.range.start {
-                continue;
-            }
             if let Some(calendar) = snapshot.feed.accounts.iter_mut()
                 .find(|account| account.id == account_id)
                 .and_then(|account| account.calendars.iter_mut().find(|calendar| calendar.id == calendar_id))
             {
-                calendar.upsert_event(event);
+                if snapshot.has_coverage && snapshot.range.overlaps(&event.timing) {
+                    calendar.upsert_event(event);
+                } else if event.id.is_some() {
+                    calendar.events.retain(|old| old.id != event.id);
+                }
             }
+        }
+    }
+
+    pub fn record_response(&mut self, entry: &Entry, response: &str) {
+        for snapshot in &mut self.snapshots {
+            snapshot.feed.record_response(entry, response);
         }
     }
 
@@ -316,11 +335,45 @@ mod tests {
             "id":"new-event","title":"Just saved","location":"","declined":false,
             "kind":"timed","start":60,"end":80
         }"#).unwrap();
-        cache.add_event("work", "team", &event);
-        cache.add_event("work", "team", &event);
+        cache.save_event("work", "team", &event);
+        cache.save_event("work", "team", &event);
         assert!(cache.snapshots.iter().all(|snapshot| {
             let events = &snapshot.feed.accounts[0].calendars[0].events;
             events.iter().filter(|event| event.id.as_deref() == Some("new-event")).count() == 1
         }));
+        let mut moved = event;
+        moved.timing = Timing::Timed { start: 100, end: 110 };
+        cache.save_event("work", "team", &moved);
+        for snapshot in &cache.snapshots {
+            let events = &snapshot.feed.accounts[0].calendars[0].events;
+            assert_eq!(events.iter().any(|old| old.id == moved.id), snapshot.range.end > 100);
+        }
+    }
+
+    #[test]
+    fn reply_updates_the_same_all_day_occurrence_in_each_snapshot() {
+        let mut initial = feed();
+        let event: Event = serde_json::from_str(r#"{
+            "id":"series","title":"Invitation","location":"","declined":false,
+            "kind":"all_day","start":"2026-12-09","end":"2026-12-10",
+            "invitation":{"email":"me@example.invalid","recurrence_id":"20261209"},
+            "attendees":[{"name":"Me","email":"me@example.invalid","organizer":false,"optional":false,"response":"accepted"}]
+        }"#).unwrap();
+        let mut next = event.clone();
+        next.invitation.as_mut().unwrap().recurrence_id = Some("20261216".into());
+        initial.accounts[0].calendars[0].events = vec![event.clone(), next];
+        let mut cache = Cache::default();
+        cache.store(range(0, 100), 1_000, initial.clone());
+        cache.store(range(20, 120), 1_100, initial);
+        let entry = Entry { event, account_id: "work".into(), calendar_id: "team".into(),
+            calendar: "Team".into(), color: String::new() };
+        cache.record_response(&entry, "declined");
+        for snapshot in cache.snapshots {
+            let events = &snapshot.feed.accounts[0].calendars[0].events;
+            assert!(events[0].declined);
+            assert_eq!(events[0].my_attendee().unwrap().response, "declined");
+            assert!(!events[1].declined);
+            assert_eq!(events[1].my_attendee().unwrap().response, "accepted");
+        }
     }
 }

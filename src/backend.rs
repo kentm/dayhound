@@ -2,7 +2,7 @@ use gtk::{gio, prelude::*};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
-use crate::calendar::{Event, Preferences};
+use crate::calendar::{EditVersion, Event, Invitation, Preferences, Timing};
 
 const HELPER: &str = include_str!("../scripts/calendar_backend.py");
 
@@ -15,7 +15,7 @@ pub struct Request<'a> {
 }
 
 #[derive(Serialize)]
-pub struct CreateRequest {
+pub struct SaveRequest {
     pub operation: &'static str,
     pub account: String,
     pub calendar: String,
@@ -23,13 +23,25 @@ pub struct CreateRequest {
     pub title: String,
     pub location: String,
     pub description: String,
-    pub start: i64,
-    pub end: i64,
+    pub edit: Option<EditVersion>,
+    #[serde(flatten)]
+    pub timing: Timing,
+}
+
+#[derive(Serialize)]
+pub struct ReplyRequest<'a> {
+    pub operation: &'static str,
+    pub account: &'a str,
+    pub calendar: &'a str,
+    pub id: &'a str,
+    pub invitation: &'a Invitation,
+    pub response: &'a str,
 }
 
 #[derive(Deserialize)]
-pub struct CreateResult {
+pub struct WriteResult {
     pub event: Option<Event>,
+    pub response: Option<String>,
     pub error: Option<String>,
     #[serde(default)]
     pub retry_after: u64,

@@ -108,7 +108,7 @@ fn details(entry: &Entry, zones: &Zones) -> String {
     if !entry.event.location.is_empty() && !location_is_link {
         details.push_str(&format!("\n{}", entry.event.location));
     }
-    if entry.event.declined {
+    if entry.event.declined && entry.event.invitation.is_none() {
         details.push_str("\nDeclined");
     }
     details
@@ -134,13 +134,13 @@ fn event_button(ui: &Rc<Ui>, entry: &Entry, zones: &Zones, height: i32, time: Op
     button.set_child(Some(&display));
     let details = details(entry, zones);
     let title = entry.event.title.clone();
-    let event = entry.event.clone();
+    let entry = entry.clone();
     button.set_tooltip_text(Some(&format!("{title}\n{details}")));
     button.update_property(&[gtk::accessible::Property::Label(&title)]);
-    let parent = ui.window.downgrade();
+    let weak = Rc::downgrade(ui);
     button.connect_clicked(move |_| {
-        if let Some(window) = parent.upgrade() {
-            event_details::present(&window, &event, &details);
+        if let Some(ui) = weak.upgrade() {
+            event_details::present(&ui, &entry, &details);
         }
     });
     button

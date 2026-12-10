@@ -1,7 +1,7 @@
 use chrono::{Days, NaiveDate};
 use std::collections::BTreeMap;
 
-use crate::calendar::{Account, Attendee, Calendar, Event, Feed, MeetingLink, MeetingProvider, Timing};
+use crate::calendar::{Account, Attendee, Calendar, EditVersion, Event, Feed, Invitation, MeetingLink, MeetingProvider, Timing};
 
 pub fn today() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()
@@ -41,6 +41,7 @@ pub fn feed(first: NaiveDate, last: NaiveDate, visibility: &BTreeMap<String, boo
         color: color.into(),
         enabled: visibility.get(id).copied().unwrap_or(true),
         writable: Some(true),
+        owned: Some(true),
         events: Vec::new(),
         error: String::new(),
         retain_cached: false,
@@ -81,7 +82,8 @@ pub fn feed(first: NaiveDate, last: NaiveDate, visibility: &BTreeMap<String, boo
                 &sydney, date.year(), date.month() as i32, date.day() as i32, hour, minute, 0.0,
             ).unwrap().to_unix();
             calendars[calendar].events.push(Event {
-                id: None,
+                id: Some(format!("event-{start}-{calendar}")),
+                edit: (title != "Pacific handoff").then(|| EditVersion { etag: "demo".into(), occurrence: false }),
                 title: title.into(),
                 location: String::new(),
                 description: String::new(),
@@ -92,6 +94,9 @@ pub fn feed(first: NaiveDate, last: NaiveDate, visibility: &BTreeMap<String, boo
                 }),
                 attendees: if title == "Pacific handoff" { handoff_attendees() } else { Vec::new() },
                 attendees_omitted: false,
+                invitation: (title == "Pacific handoff").then(|| Invitation {
+                    email: "avery@example.invalid".into(), recurrence_id: None, instance_start: None,
+                }),
                 timing: Timing::Timed { start, end: start + duration * 60 },
             });
         }
@@ -100,9 +105,11 @@ pub fn feed(first: NaiveDate, last: NaiveDate, visibility: &BTreeMap<String, boo
         ] {
             let start = sunday + Days::new(offset);
             calendars[calendar].events.push(Event {
-                id: None, title: title.into(), location: String::new(), description: String::new(),
+                id: Some(format!("day-{start}-{calendar}")),
+                edit: Some(EditVersion { etag: "demo".into(), occurrence: false }),
+                title: title.into(), location: String::new(), description: String::new(),
                 declined: false, meeting: None,
-                attendees: Vec::new(), attendees_omitted: false,
+                attendees: Vec::new(), attendees_omitted: false, invitation: None,
                 timing: Timing::AllDay { start, end: start + Days::new(length) },
             });
         }

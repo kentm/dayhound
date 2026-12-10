@@ -79,6 +79,8 @@ pub struct Calendar {
     pub enabled: bool,
     #[serde(default)]
     pub writable: Option<bool>,
+    #[serde(default)]
+    pub owned: Option<bool>,
     pub events: Vec<Event>,
     pub error: String,
     #[serde(default)]
@@ -89,6 +91,8 @@ pub struct Calendar {
 pub struct Event {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
+    pub edit: Option<EditVersion>,
     pub title: String,
     pub location: String,
     #[serde(default)]
@@ -99,8 +103,55 @@ pub struct Event {
     pub attendees: Vec<Attendee>,
     #[serde(default)]
     pub attendees_omitted: bool,
+    #[serde(default)]
+    pub invitation: Option<Invitation>,
     #[serde(flatten)]
     pub timing: Timing,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EditVersion {
+    pub etag: String,
+    pub occurrence: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Invitation {
+    pub email: String,
+    pub recurrence_id: Option<String>,
+    pub instance_start: Option<i64>,
+}
+
+impl Event {
+    pub fn my_attendee(&self) -> Option<&Attendee> {
+        let email = &self.invitation.as_ref()?.email;
+        self.attendees.iter().find(|a| !a.organizer && a.email.eq_ignore_ascii_case(email))
+    }
+
+    pub fn record_response(&mut self, response: &str) {
+        let Some(invitation) = &self.invitation else { return };
+        if let Some(attendee) = self.attendees.iter_mut()
+            .find(|a| !a.organizer && a.email.eq_ignore_ascii_case(&invitation.email))
+        {
+            response.clone_into(&mut attendee.response);
+            self.declined = response == "declined";
+        }
+    }
+}
+
+impl Feed {
+    pub fn record_response(&mut self, entry: &Entry, response: &str) {
+        let Some(invitation) = &entry.event.invitation else { return };
+        let Some(calendar) = self.accounts.iter_mut().find(|a| a.id == entry.account_id)
+            .and_then(|a| a.calendars.iter_mut().find(|c| c.id == entry.calendar_id)) else { return };
+        for event in &mut calendar.events {
+            if event.id == entry.event.id && event.invitation.as_ref().is_some_and(|other|
+                other.recurrence_id == invitation.recurrence_id && other.email.eq_ignore_ascii_case(&invitation.email))
+            {
+                event.record_response(response);
+            }
+        }
+    }
 }
 
 impl Calendar {
@@ -272,6 +323,8 @@ impl Day {
 #[derive(Clone)]
 pub struct Entry {
     pub event: Event,
+    pub account_id: String,
+    pub calendar_id: String,
     pub color: String,
     pub calendar: String,
 }
@@ -337,6 +390,7 @@ mod tests {
     fn event(timing: Timing) -> Event {
         Event {
             id: None,
+            edit: None,
             title: "Meeting".into(),
             location: String::new(),
             description: String::new(),
@@ -344,6 +398,7 @@ mod tests {
             meeting: None,
             attendees: Vec::new(),
             attendees_omitted: false,
+            invitation: None,
             timing,
         }
     }
@@ -406,6 +461,7 @@ mod tests {
         let entries: Vec<_> = [(start, day.end), (start + 1800, day.end)]
             .into_iter()
             .map(|(start, end)| Entry {
+                account_id: "work".into(), calendar_id: "test".into(),
                 event: event(Timing::Timed { start, end }), calendar: "Test".into(), color: "#ffffff".into()
             }).collect();
         let positions = timed_layout(day, &entries);

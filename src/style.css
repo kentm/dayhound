@@ -1,9 +1,13 @@
 @define-color dayhound_accent_text mix(@window_fg_color, @accent_bg_color, .28);
 
 .app-header {
-  min-height: 48px;
+  min-height: 34px;
   background-color: var(--headerbar-bg-color);
   border-bottom: 1px solid alpha(var(--window-fg-color), .08);
+}
+.app-header > windowhandle > box {
+  padding-top: 0;
+  padding-bottom: 0;
 }
 .sidebar {
   background: mix(@window_bg_color, @window_fg_color, .028);

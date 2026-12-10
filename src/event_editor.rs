@@ -1,12 +1,12 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use gtk::glib;
 
 use crate::{
-    backend::CreateRequest,
-    calendar::{format_time, in_zone},
+    backend::SaveRequest,
+    calendar::{Event, Timing, format_time, in_zone},
     ui::{Ui, label},
 };
 
@@ -21,10 +21,10 @@ pub struct Destination {
 pub fn present(
     ui: &Rc<Ui>,
     zone: glib::TimeZone,
-    start: i64,
-    end: i64,
+    timing: Timing,
     calendars: Vec<Destination>,
     last_calendar: Option<&str>,
+    existing: Option<&Event>,
 ) {
     if calendars.is_empty() {
         let notice = adw::AlertDialog::new(
@@ -37,8 +37,14 @@ pub fn present(
         return;
     }
 
+    let edit = existing.and_then(|event| event.edit.clone());
+    let heading = match &edit {
+        Some(version) if version.occurrence => "Edit this occurrence",
+        Some(_) => "Edit event",
+        None => "New event",
+    };
     let dialog = adw::Dialog::builder()
-        .title("New event")
+        .title(heading)
         .content_width(520)
         .content_height(500)
         .build();
@@ -67,9 +73,15 @@ pub fn present(
     }
     let title = gtk::Entry::new();
     title.set_placeholder_text(Some("Event title"));
-    let start_field = gtk::Entry::builder().text(format_time(start, &zone, DATE_FORMAT)).build();
-    let end_field = gtk::Entry::builder().text(format_time(end, &zone, DATE_FORMAT)).build();
-    let zone_hint = label(&format!("{} · YYYY-MM-DD HH:MM", zone.identifier()), "dim-label");
+    let (from, until, end_label, hint) = match timing {
+        Timing::Timed { start, end } => (format_time(start, &zone, DATE_FORMAT),
+            format_time(end, &zone, DATE_FORMAT), "End", format!("{} · YYYY-MM-DD HH:MM", zone.identifier())),
+        Timing::AllDay { start, end } => (start.to_string(), end.pred_opt().unwrap_or(start).to_string(),
+            "Last day", "All day · YYYY-MM-DD".into()),
+    };
+    let start_field = gtk::Entry::builder().text(from).build();
+    let end_field = gtk::Entry::builder().text(until).build();
+    let zone_hint = label(&hint, "dim-label");
     let location = gtk::Entry::new();
     let description = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar)
         .left_margin(8).right_margin(8).top_margin(6).bottom_margin(6).build();
@@ -77,9 +89,16 @@ pub fn present(
         .min_content_height(94).vexpand(true).has_frame(true).child(&description).build();
 
     add_field(&form, "Title", &title);
-    add_field(&form, "Calendar", &calendar);
+    if let Some(event) = existing {
+        title.set_text(&event.title);
+        location.set_text(&event.location);
+        description.buffer().set_text(&event.description);
+        add_field(&form, "Calendar", &label(&calendars[0].label, ""));
+    } else {
+        add_field(&form, "Calendar", &calendar);
+    }
     let times = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    for (name, field) in [("Start", &start_field), ("End", &end_field)] {
+    for (name, field) in [("Start", &start_field), (end_label, &end_field)] {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
         column.set_hexpand(true);
         add_field(&column, name, field);
@@ -90,6 +109,9 @@ pub fn present(
     add_field(&form, "Location", &location);
     add_field(&form, "Description", &notes);
     description.update_property(&[gtk::accessible::Property::Label("Description")]);
+    if existing.is_some_and(|event| event.attendees.iter().any(|guest| !guest.organizer) || event.attendees_omitted) {
+        form.append(&label("Google Calendar will notify guests of changes.", "dim-label"));
+    }
     let feedback = label("", "error");
     feedback.set_wrap(true);
     feedback.set_visible(false);
@@ -108,7 +130,8 @@ pub fn present(
 
     let weak_dialog = dialog.downgrade();
     let weak_ui = Rc::downgrade(ui);
-    let initial_id = glib::uuid_string_random().replace('-', "");
+    let initial_id = existing.and_then(|event| event.id.clone())
+        .unwrap_or_else(|| glib::uuid_string_random().replace('-', ""));
     let focus_title = title.clone();
     save.connect_clicked(move |button| {
         let (Some(dialog), Some(ui)) = (weak_dialog.upgrade(), weak_ui.upgrade()) else { return };
@@ -118,22 +141,18 @@ pub fn present(
                 return Err("Enter a title.");
             }
             let destination = calendars.get(calendar.selected() as usize).ok_or("Choose a calendar.")?;
-            let begin = parse_time(&start_field.text(), &zone, start)?;
-            let finish = parse_time(&end_field.text(), &zone, end)?;
-            if begin >= finish {
-                return Err("The end must be after the start.");
-            }
+            let timing = edited_timing(&timing, &start_field.text(), &end_field.text(), &zone)?;
             let buffer = description.buffer();
-            Ok(CreateRequest {
-                operation: "create",
+            Ok(SaveRequest {
+                operation: if edit.is_some() { "update" } else { "create" },
                 account: destination.account.clone(),
                 calendar: destination.calendar.clone(),
                 id: initial_id.clone(),
                 title,
                 location: location.text().trim().to_owned(),
                 description: buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string(),
-                start: begin,
-                end: finish,
+                timing,
+                edit: edit.clone(),
             })
         })();
         let request = match result {
@@ -152,7 +171,7 @@ pub fn present(
         button.set_label("Saving…");
         dialog.set_can_close(false);
         let (form, cancel, button, feedback) = (form.clone(), cancel.clone(), button.clone(), feedback.clone());
-        ui.create_event(request, move |result| {
+        ui.save_event(request, move |result| {
             dialog.set_can_close(true);
             match result {
                 Ok(()) => { dialog.close(); }
@@ -179,6 +198,25 @@ fn add_field(container: &gtk::Box, name: &str, input: &impl IsA<gtk::Widget>) {
     group.append(&caption);
     group.append(input);
     container.append(&group);
+}
+
+fn edited_timing(original: &Timing, begin: &str, finish: &str, zone: &glib::TimeZone) -> Result<Timing, &'static str> {
+    match *original {
+        Timing::Timed { start, end } => {
+            let start = parse_time(begin, zone, start)?;
+            let end = parse_time(finish, zone, end)?;
+            if start >= end { return Err("The end must be after the start."); }
+            Ok(Timing::Timed { start, end })
+        }
+        Timing::AllDay { .. } => {
+            let parse = |text: &str| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d")
+                .map_err(|_| "Use YYYY-MM-DD for the start and last day.");
+            let start = parse(begin)?;
+            let end = parse(finish)?.succ_opt().ok_or("Choose an earlier last day.")?;
+            if start >= end { return Err("The last day must be on or after the start."); }
+            Ok(Timing::AllDay { start, end })
+        }
+    }
 }
 
 fn parse_time(text: &str, zone: &glib::TimeZone, original: i64) -> Result<i64, &'static str> {
@@ -217,6 +255,16 @@ fn parse_time(text: &str, zone: &glib::TimeZone, original: i64) -> Result<i64, &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_day_editor_treats_the_last_day_as_inclusive() {
+        let start = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let original = Timing::AllDay { start, end: start.succ_opt().unwrap() };
+        let zone = glib::TimeZone::utc();
+        assert!(matches!(edited_timing(&original, "2026-12-10", "2026-12-10", &zone),
+            Ok(Timing::AllDay { end, .. }) if end == start.succ_opt().unwrap()));
+        assert!(edited_timing(&original, "2026-12-10", "2026-12-09", &zone).is_err());
+    }
 
     #[test]
     fn event_time_parser_checks_gaps_and_preserves_the_selected_side_of_a_fold() {

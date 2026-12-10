@@ -24,7 +24,7 @@ struct State {
     displayed: Option<(Range, i64)>,
     generation: u64,
     busy: bool,
-    creating: bool,
+    writing: bool,
     demo_events: Vec<(String, Event)>,
     error: String,
 }
@@ -215,7 +215,7 @@ pub fn build(app: &adw::Application, demo_mode: bool) -> Rc<Ui> {
             preferences, selected, feed: Feed::default(),
             cache: if demo_mode { Cache::default() } else { Cache::read() },
             displayed: None,
-            generation: 0, busy: false, creating: false, demo_events: Vec::new(), error: String::new(),
+            generation: 0, busy: false, writing: false, demo_events: Vec::new(), error: String::new(),
         }),
     });
 
@@ -226,7 +226,7 @@ pub fn build(app: &adw::Application, demo_mode: bool) -> Rc<Ui> {
     connect(&create, &ui, |ui| ui.new_event());
     let weak = Rc::downgrade(&ui);
     ui.window.connect_close_request(move |_| {
-        if weak.upgrade().is_some_and(|ui| ui.state.borrow().creating) {
+        if weak.upgrade().is_some_and(|ui| ui.state.borrow().writing) {
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
@@ -322,19 +322,45 @@ impl Ui {
         }).collect();
         let last_calendar = state.preferences.last_event_calendar.clone();
         drop(state);
-        event_editor::present(self, self.zones().primary, start, end, calendars, last_calendar.as_deref());
+        event_editor::present(self, self.zones().primary, Timing::Timed { start, end }, calendars, last_calendar.as_deref(), None);
     }
 
-    pub fn create_event(
+    fn edit_destination(&self, entry: &Entry) -> Option<event_editor::Destination> {
+        entry.event.id.as_ref()?;
+        entry.event.edit.as_ref()?;
+        let state = self.state.borrow();
+        let account = state.feed.accounts.iter().find(|account| account.id == entry.account_id)?;
+        let calendar = account.calendars.iter().find(|calendar| calendar.id == entry.calendar_id)?;
+        (calendar.enabled && calendar.owned == Some(true) && calendar.writable == Some(true))
+            .then(|| event_editor::Destination {
+                account: account.id.clone(), calendar: calendar.id.clone(),
+                label: format!("{} · {}", calendar.label, account.label),
+            })
+    }
+
+    pub fn can_edit(&self, entry: &Entry) -> bool {
+        self.edit_destination(entry).is_some()
+    }
+
+    pub fn edit_event(self: &Rc<Self>, entry: &Entry) {
+        if let Some(destination) = self.edit_destination(entry) {
+            event_editor::present(self, self.zones().primary, entry.event.timing.clone(),
+                vec![destination], None, Some(&entry.event));
+        }
+    }
+
+    pub fn save_event(
         self: &Rc<Self>,
-        request: backend::CreateRequest,
+        request: backend::SaveRequest,
         done: impl FnOnce(Result<(), String>) + 'static,
     ) {
         let mut state = self.state.borrow_mut();
-        let available = state.feed.accounts.iter().find(|account| account.id == request.account)
-            .and_then(|account| account.calendars.iter().find(|calendar| calendar.id == request.calendar))
-            .is_some_and(|calendar| calendar.enabled && calendar.writable == Some(true));
-        if !available || state.creating {
+        let destination = state.feed.accounts.iter().find(|account| account.id == request.account)
+            .and_then(|account| account.calendars.iter().find(|calendar| calendar.id == request.calendar));
+        let editing = request.edit.is_some();
+        let available = destination.is_some_and(|calendar| calendar.enabled && calendar.writable == Some(true)
+            && (!editing || calendar.owned == Some(true)));
+        if !available || state.writing {
             done(Err("This calendar is no longer available for saving.".into()));
             return;
         }
@@ -343,65 +369,127 @@ impl Ui {
             return;
         }
         if self.demo {
-            state.preferences.last_event_calendar = Some(request.calendar.clone());
-            state.demo_events.push((request.calendar, Event {
+            let original = destination.and_then(|cal| cal.events.iter().find(|e| e.id.as_ref() == Some(&request.id)));
+            let event = Event {
                 id: Some(request.id),
-                title: request.title,
-                description: request.description,
-                location: request.location,
-                declined: false,
-                meeting: None,
-                attendees: Vec::new(),
-                attendees_omitted: false,
-                timing: Timing::Timed { start: request.start, end: request.end },
-            }));
+                edit: Some(request.edit.unwrap_or_else(|| calendar::EditVersion { etag: "demo".into(), occurrence: false })),
+                title: request.title, description: request.description, location: request.location,
+                timing: request.timing,
+                declined: original.is_some_and(|e| e.declined),
+                meeting: original.and_then(|e| e.meeting.clone()),
+                attendees: original.map(|e| e.attendees.clone()).unwrap_or_default(),
+                attendees_omitted: original.is_some_and(|e| e.attendees_omitted),
+                invitation: original.and_then(|e| e.invitation.clone()),
+            };
+            if !editing { state.preferences.last_event_calendar = Some(request.calendar.clone()); }
+            state.demo_events.retain(|(cal, old)| cal != &request.calendar || old.id != event.id);
+            state.demo_events.push((request.calendar, event));
             drop(state);
             self.refresh(false);
             done(Ok(()));
             return;
         }
 
-        // A sync started before this write could otherwise replace the newly saved event.
+        drop(state);
+        let account = request.account.clone();
+        let calendar = request.calendar.clone();
+        let weak = Rc::downgrade(self);
+        self.write_event(&request, move |state, reply| {
+            let event = reply.event.ok_or("The calendar didn’t confirm the save.")?;
+            state.cache.save_event(&account, &calendar, &event);
+            if let Some(calendar) = state.feed.accounts.iter_mut().find(|item| item.id == account)
+                .and_then(|item| item.calendars.iter_mut().find(|item| item.id == calendar))
+            {
+                calendar.upsert_event(&event);
+            }
+            if !editing { state.preferences.last_event_calendar = Some(calendar); }
+            Ok(())
+        }, move |result| {
+            if result.is_ok() && let Some(ui) = weak.upgrade() { ui.save(); }
+            done(result);
+        });
+    }
+
+    pub fn respond(self: &Rc<Self>, entry: &Entry, response: &'static str, done: impl FnOnce(Result<(), String>) + 'static) {
+        let (Some(id), Some(invitation)) = (&entry.event.id, &entry.event.invitation) else {
+            done(Err("Refresh the calendar and reopen this invitation.".into()));
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        let available = state.feed.accounts.iter().find(|a| a.id == entry.account_id)
+            .and_then(|a| a.calendars.iter().find(|c| c.id == entry.calendar_id))
+            .is_some_and(|c| c.enabled && c.writable == Some(true));
+        if !available || state.writing {
+            done(Err("This calendar is currently unavailable for replies.".into()));
+            return;
+        }
+        if entry.calendar_id.starts_with("google:") && wall_seconds() < state.cache.retry_at {
+            done(Err("Google Calendar is temporarily busy. Try again in a moment.".into()));
+            return;
+        }
+        if self.demo {
+            let mut updated = entry.event.clone();
+            updated.record_response(response);
+            state.demo_events.retain(|(cal, event)| cal != &entry.calendar_id || event.id != updated.id);
+            state.demo_events.push((entry.calendar_id.clone(), updated));
+            drop(state);
+            self.refresh(false);
+            done(Ok(()));
+            return;
+        }
+        drop(state);
+        let request = backend::ReplyRequest {
+            operation: "respond", account: &entry.account_id, calendar: &entry.calendar_id,
+            id, invitation, response,
+        };
+        let entry = entry.clone();
+        self.write_event(&request, move |state, reply| {
+            if reply.response.as_deref() != Some(response) {
+                return Err("The calendar didn’t confirm your response. Refresh to check it.".into());
+            }
+            state.cache.record_response(&entry, response);
+            state.feed.record_response(&entry, response);
+            Ok(())
+        }, done);
+    }
+
+    fn write_event(
+        self: &Rc<Self>, request: &impl serde::Serialize,
+        apply: impl FnOnce(&mut State, backend::WriteResult) -> Result<(), String> + 'static,
+        done: impl FnOnce(Result<(), String>) + 'static,
+    ) {
+        let mut state = self.state.borrow_mut();
+        // A sync started before this write could otherwise restore stale events.
         if let Some(process) = self.process.borrow_mut().take() {
             process.force_exit();
             state.generation += 1;
             state.busy = false;
         }
-        state.creating = true;
+        state.writing = true;
         drop(state);
         self.render_status();
 
         let weak = Rc::downgrade(self);
-        let account = request.account.clone();
-        let calendar = request.calendar.clone();
         let done = Rc::new(RefCell::new(Some(done)));
         let finished = done.clone();
-        let started = backend::start::<backend::CreateResult>(&request, move |reply| {
+        let started = backend::start::<backend::WriteResult>(request, move |reply| {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = ui.state.borrow_mut();
-            state.creating = false;
+            state.writing = false;
             let result = reply.and_then(|reply| {
                 if reply.retry_after > 0 {
                     state.cache.defer_retry(wall_seconds(), reply.retry_after);
                     let _ = state.cache.save();
                 }
-                let event = reply.event.ok_or_else(|| reply.error
-                    .unwrap_or_else(|| "The calendar didn’t confirm the save.".into()))?;
-                state.cache.add_event(&account, &calendar, &event);
-                if let Some(calendar) = state.feed.accounts.iter_mut().find(|item| item.id == account)
-                    .and_then(|item| item.calendars.iter_mut().find(|item| item.id == calendar))
-                {
-                    calendar.upsert_event(&event);
-                }
+                if let Some(error) = reply.error { return Err(error); }
+                apply(&mut state, reply)?;
                 if state.cache.save().is_err() {
-                    state.error = "Event saved. Couldn’t update the local calendar cache.".into();
+                    state.error = "Changes saved. Couldn’t update the local calendar cache.".into();
                 }
-                state.preferences.last_event_calendar = Some(calendar);
                 Ok(())
             });
             drop(state);
             if result.is_ok() {
-                ui.save();
                 ui.render();
             } else {
                 ui.render_status();
@@ -420,7 +508,8 @@ impl Ui {
                 });
             }
             Err(error) => {
-                self.state.borrow_mut().creating = false;
+                self.state.borrow_mut().writing = false;
+                self.render_status();
                 if let Some(done) = done.borrow_mut().take() {
                     done(Err(error));
                 }
@@ -663,6 +752,7 @@ impl Ui {
                         continue;
                     }
                     entries.extend(calendar.events.iter().map(|event| Entry {
+                        account_id: account.id.clone(), calendar_id: calendar.id.clone(),
                         event: event.clone(), color: calendar.color.clone(), calendar: calendar.label.clone(),
                     }));
                 }
@@ -850,9 +940,11 @@ impl Ui {
 
     fn render_status(&self) {
         let state = self.state.borrow();
-        self.spinner.set_visible(state.busy);
-        self.spinner.set_spinning(state.busy);
-        let message = if self.demo {
+        self.spinner.set_visible(state.busy || state.writing);
+        self.spinner.set_spinning(state.busy || state.writing);
+        let message = if state.writing {
+            "Saving changes…".into()
+        } else if self.demo {
             "Demo calendars".into()
         } else if state.busy {
             if state.feed.accounts.is_empty() {
@@ -931,7 +1023,7 @@ impl Ui {
             }
         }
 
-        let sync = needs_sync && !state.busy && !state.creating && now >= state.cache.retry_at;
+        let sync = needs_sync && !state.busy && !state.writing && now >= state.cache.retry_at;
         let range = fetched_range.unwrap_or_else(|| {
             // One six-week range covers month, week, and three-day navigation.
             let first = View::Month.first(selected);
