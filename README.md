@@ -35,7 +35,9 @@ theme changes. Each calendar keeps its own event color.
 
 - Enable Calendar for your accounts in GNOME Online Accounts, then launch
   Dayhound or click Refresh. The sidebar groups multiple calendars by account
-  and lets you toggle them independently.
+  and lets you toggle them independently. Drag an account heading above or below
+  another group to change the sidebar order. With the keyboard, focus an account
+  heading and press **Alt+Up** or **Alt+Down**. Dayhound remembers the order.
 - Dayhound saves recent calendar ranges in a private XDG cache file and opens
   with saved events when available. A successful sync keeps a range fresh for
   ten minutes. Switching among Month, Week, and 3 days reuses any range that

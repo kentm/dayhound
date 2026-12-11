@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    backend,
+    account_order, backend,
     cache::{Cache, Range},
     calendar::{self, Day, Entry, Event, Feed, Preferences, Timing, View, Zones, format_date},
     demo, event_editor, grid,
@@ -766,7 +766,7 @@ impl Ui {
         }
         self.date_label.set_text(&range_title(view, selected, &days));
         self.render_mini(selected);
-        self.render_calendars();
+        self.render_calendars(None);
 
         if let Some(scroll) = self.grid_scroll.borrow_mut().take()
             && self.pending_scroll.get().is_none()
@@ -845,7 +845,29 @@ impl Ui {
         self.mini.append(&grid);
     }
 
-    fn render_calendars(self: &Rc<Self>) {
+    pub(crate) fn move_account(
+        self: &Rc<Self>, source: &str, target: &str, after: bool,
+    ) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(order) = state.preferences.order_after_move(&state.feed.accounts, source, target, after)
+        else { return false };
+        let previous = std::mem::replace(&mut state.preferences.account_order, order);
+        if !self.demo && backend::save_preferences(&state.preferences).is_err() {
+            state.preferences.account_order = previous;
+            state.error = "Couldn’t save the calendar account order.".into();
+            drop(state);
+            self.render_status();
+            return false;
+        }
+        drop(state);
+        let moved = source.to_owned();
+        let ui = Rc::clone(self);
+        // Let GTK finish the drop or keyboard event before replacing its widgets.
+        glib::idle_add_local_once(move || ui.render_calendars(Some(&moved)));
+        true
+    }
+
+    fn render_calendars(self: &Rc<Self>, focus_account: Option<&str>) {
         clear(&self.calendars);
         let state = self.state.borrow();
         self.calendars.append(&label("Calendars", "section-title"));
@@ -861,16 +883,22 @@ impl Ui {
             hint.set_max_width_chars(24);
             self.calendars.append(&hint);
         }
-        for account in &state.feed.accounts {
-            let heading = label(&account.label, "account-heading");
-            heading.set_ellipsize(pango::EllipsizeMode::End);
-            heading.set_tooltip_text(Some(&account.label));
-            self.calendars.append(&heading);
+        let accounts = state.preferences.ordered_accounts(&state.feed.accounts);
+        for (index, &account) in accounts.iter().enumerate() {
+            let group = gtk::Box::new(gtk::Orientation::Vertical, self.calendars.spacing());
+            self.calendars.append(&group);
+            let previous = index.checked_sub(1).map(|i| accounts[i]);
+            let next = accounts.get(index + 1).copied();
+            let heading = account_order::heading(self, &group, account, previous, next);
+            group.append(&heading);
+            if focus_account == Some(&account.id) {
+                heading.grab_focus();
+            }
             if !account.error.is_empty() {
                 let error = label(&account.error, "sidebar-hint");
                 error.set_wrap(true);
                 error.set_max_width_chars(24);
-                self.calendars.append(&error);
+                group.append(&error);
             }
             for calendar in &account.calendars {
                 colors.push_str(&grid::color_rules(&calendar.color));
@@ -909,7 +937,7 @@ impl Ui {
                         ui.toggle_calendar(&id, check.is_active());
                     }
                 });
-                self.calendars.append(&row);
+                group.append(&row);
             }
         }
         self.style.load_from_string(&colors);

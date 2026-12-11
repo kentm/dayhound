@@ -210,10 +210,48 @@ pub enum Timing {
 #[serde(default)]
 pub struct Preferences {
     pub visibility: BTreeMap<String, bool>,
+    pub account_order: Vec<String>,
     pub view: View,
     pub primary: Option<String>,
     pub secondary: Option<String>,
     pub last_event_calendar: Option<String>,
+}
+
+impl Preferences {
+    pub fn ordered_accounts<'a>(&self, accounts: &'a [Account]) -> Vec<&'a Account> {
+        let mut ordered: Vec<_> = accounts.iter().collect();
+        ordered.sort_by_key(|account| {
+            self.account_order.iter().position(|id| id == &account.id).unwrap_or(usize::MAX)
+        });
+        ordered
+    }
+
+    pub fn order_after_move(
+        &self, accounts: &[Account], source: &str, target: &str, after: bool,
+    ) -> Option<Vec<String>> {
+        let mut visible = self.ordered_accounts(accounts);
+        let from = visible.iter().position(|a| a.id == source)?;
+        let to = visible.iter().position(|a| a.id == target)?;
+        let insertion = to + usize::from(after) - usize::from(from < to);
+        if from == to || from == insertion {
+            return None;
+        }
+        let moved = visible.remove(from);
+        visible.insert(insertion, moved);
+
+        // An account can be absent from a refresh. Keep its saved place.
+        let mut reordered = visible.into_iter().map(|a| a.id.clone());
+        let mut order = Vec::new();
+        for id in &self.account_order {
+            if accounts.iter().any(|a| &a.id == id) {
+                order.extend(reordered.next());
+            } else {
+                order.push(id.clone());
+            }
+        }
+        order.extend(reordered);
+        Some(order)
+    }
 }
 
 pub struct Zones {
@@ -401,6 +439,40 @@ mod tests {
             invitation: None,
             timing,
         }
+    }
+
+    fn accounts(ids: &[&str]) -> Vec<Account> {
+        ids.iter().map(|id| Account {
+            id: (*id).into(), label: "Shared label".into(), calendars: vec![],
+            error: String::new(), retain_cached: false,
+        }).collect()
+    }
+
+    #[test]
+    fn sidebar_order_round_trips_and_new_accounts_follow_the_saved_ones() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"visibility":{"work":false}}"#).unwrap();
+        let initial = accounts(&["a", "b", "c"]);
+        assert!(prefs.account_order.is_empty());
+        prefs.account_order = prefs.order_after_move(&initial, "c", "a", false).unwrap();
+        let saved: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(saved.visibility.get("work"), Some(&false));
+        let refreshed = accounts(&["new-1", "b", "new-2", "a", "c"]);
+        let ids: Vec<_> = saved.ordered_accounts(&refreshed).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["c", "a", "b", "new-1", "new-2"]);
+    }
+
+    #[test]
+    fn moving_visible_accounts_preserves_missing_slots_and_ignores_stale_drops() {
+        let prefs = Preferences {
+            account_order: ["a", "offline", "b", "c"].map(String::from).to_vec(),
+            ..Preferences::default()
+        };
+        let visible = accounts(&["c", "b", "a"]);
+        assert_eq!(prefs.order_after_move(&visible, "a", "c", true).unwrap(), ["b", "offline", "c", "a"]);
+        assert!(prefs.order_after_move(&visible, "b", "a", true).is_none());
+        assert!(prefs.order_after_move(&visible, "a", "a", true).is_none());
+        assert!(prefs.order_after_move(&visible, "offline", "a", false).is_none());
+        assert!(prefs.order_after_move(&visible, "a", "offline", true).is_none());
     }
 
     #[test]
