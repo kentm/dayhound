@@ -26,6 +26,9 @@ launcher. It installs under `~/.local` by default and accepts another prefix as
 its first argument. Set `DAYHOUND_BINARY=target/debug/dayhound` when running the
 script to install an existing debug build.
 
+On Omarchy, the installer adds the app icon to the Papercraft and Arcade sets.
+Both follow the active theme palette. The Original set uses the app’s own colors.
+
 ## Use Dayhound
 
 - Enable Calendar for your accounts in GNOME Online Accounts, then launch
