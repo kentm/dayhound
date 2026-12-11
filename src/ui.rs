@@ -900,7 +900,9 @@ impl Ui {
                 error.set_max_width_chars(24);
                 group.append(&error);
             }
-            for calendar in &account.calendars {
+            let shown = account.calendars.iter().filter(|calendar| calendar.enabled);
+            let hidden = account.calendars.iter().filter(|calendar| !calendar.enabled);
+            for calendar in shown.chain(hidden) {
                 colors.push_str(&grid::color_rules(&calendar.color));
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 row.add_css_class("calendar-filter");
