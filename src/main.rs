@@ -5,6 +5,7 @@ mod demo;
 mod event_details;
 mod event_editor;
 mod grid;
+mod theme;
 mod timeline_clock;
 mod ui;
 
@@ -35,6 +36,7 @@ fn main() -> glib::ExitCode {
     // Application ownership keeps the UI alive while its callbacks use weak references.
     let ui = Rc::new(RefCell::new(None));
     let on_shutdown = ui.clone();
+    app.connect_startup(theme::install);
     app.connect_shutdown(move |_| {
         on_shutdown.borrow_mut().take();
     });

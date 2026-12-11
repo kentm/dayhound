@@ -28,6 +28,8 @@ script to install an existing debug build.
 
 On Omarchy, the installer adds the app icon to the Papercraft and Arcade sets.
 Both follow the active theme palette. The Original set uses the app’s own colors.
+Dayhound updates its window, calendar background, and highlights when the Omarchy
+theme changes. Each calendar keeps its own event color.
 
 ## Use Dayhound
 

@@ -93,7 +93,6 @@ fn view_button(title: &str) -> gtk::ToggleButton {
 }
 
 pub fn build(app: &adw::Application, demo_mode: bool) -> Rc<Ui> {
-    app.style_manager().set_color_scheme(adw::ColorScheme::PreferDark);
     let style = gtk::CssProvider::new();
     style.load_from_string(include_str!("style.css"));
     gtk::style_context_add_provider_for_display(
@@ -189,7 +188,7 @@ pub fn build(app: &adw::Application, demo_mode: bool) -> Rc<Ui> {
     refresh.update_property(&[gtk::accessible::Property::Label("Refresh calendars")]);
     toolbar.append(&refresh);
     let create = icon_button("list-add-symbolic", "New event (Ctrl+N)");
-    create.add_css_class("suggested-action");
+    create.add_css_class("accent");
     create.update_property(&[gtk::accessible::Property::Label("New event")]);
     toolbar.append(&create);
     main.append(&toolbar);

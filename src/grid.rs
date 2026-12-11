@@ -431,9 +431,14 @@ fn timeline_day(
         overlay.add_css_class("weekend");
     }
     let canvas = gtk::DrawingArea::builder().content_height(height).hexpand(true).build();
+    canvas.add_css_class("timeline-guides");
     let demo_time = ui.demo_time();
     canvas.set_draw_func(move |widget, context, width, _| {
-        let text = widget.color();
+        let accent = widget.color();
+        let text = widget.parent().map(|parent| parent.color()).unwrap_or(accent);
+        let accent_with_opacity = |opacity| {
+            context.set_source_rgba(accent.red().into(), accent.green().into(), accent.blue().into(), opacity);
+        };
         context.set_line_width(1.0);
         let down = y(day.end - day.start);
         for tick in (day.start..day.end).step_by(1800) {
@@ -449,15 +454,15 @@ fn timeline_day(
             let bottom = end.min(day.end);
             if top < bottom {
                 context.rectangle(2.0, y(top - day.start), f64::from(width) - 4.0, y(bottom - top));
-                context.set_source_rgba(0.34, 0.58, 0.95, 0.32);
+                accent_with_opacity(0.32);
                 let _ = context.fill_preserve();
-                context.set_source_rgba(0.46, 0.68, 1.0, 0.95);
+                accent_with_opacity(0.95);
                 let _ = context.stroke();
             }
         }
         let now = demo_time.unwrap_or_else(|| glib::real_time().div_euclid(1_000_000));
         if let Some(row) = now_line_position(day, now) {
-            context.set_source_rgba(0.62, 0.46, 0.98, 0.94);
+            accent_with_opacity(0.94);
             context.set_line_width(2.0);
             context.move_to(0.0, row);
             context.line_to(width as f64, row);

@@ -1,4 +1,8 @@
-@define-color dayhound_accent_text mix(@window_fg_color, @accent_bg_color, .28);
+:root {
+  --dayhound-accent-text: mix(var(--window-fg-color), var(--accent-bg-color), .28);
+  --dayhound-selection: var(--omarchy-selection, alpha(var(--accent-bg-color), .24));
+  --dayhound-selection-fg: var(--omarchy-selection-fg, var(--dayhound-accent-text));
+}
 
 .app-header {
   min-height: 34px;
@@ -10,14 +14,14 @@
   padding-bottom: 0;
 }
 .sidebar {
-  background: mix(@window_bg_color, @window_fg_color, .028);
-  border-right: 1px solid alpha(@window_fg_color, .09);
+  background: var(--omarchy-sidebar, mix(var(--window-bg-color), var(--window-fg-color), .028));
+  border-right: 1px solid alpha(var(--window-fg-color), .09);
 }
 .sidebar-main { padding: 22px 17px; }
 .section-title { font-size: 14px; font-weight: 750; }
 .mini-chevron { padding: 1px 4px; min-width: 18px; min-height: 22px; }
 .mini-weekday {
-  color: alpha(@window_fg_color, .55);
+  color: alpha(var(--window-fg-color), .55);
   font-size: 10px;
   min-height: 23px;
   font-weight: 700;
@@ -30,11 +34,11 @@
   border-radius: 7px;
   font-variant-numeric: tabular-nums;
 }
-.mini-day.outside { color: alpha(@window_fg_color, .42); }
-.mini-day.mini-today { color: @dayhound_accent_text; font-weight: 750; }
-.mini-day.selected { color: @accent_fg_color; background: @accent_bg_color; font-weight: 750; }
+.mini-day.outside { color: alpha(var(--window-fg-color), .42); }
+.mini-day.mini-today { color: var(--dayhound-accent-text); font-weight: 750; }
+.mini-day.selected { color: var(--omarchy-selection-fg, var(--accent-fg-color)); background: var(--omarchy-selection, var(--accent-bg-color)); font-weight: 750; }
 .account-heading {
-  color: alpha(@window_fg_color, .57);
+  color: alpha(var(--window-fg-color), .57);
   font-size: 11px;
   margin-top: 9px;
   font-weight: 650;
@@ -42,55 +46,56 @@
 .calendar-filter { font-size: 13px; min-height: 25px; }
 .calendar-filter check { min-width: 13px; min-height: 13px; }
 .calendar-dot { font-size: 12px; }
-.sidebar-hint, .status-text, .muted { color: alpha(@window_fg_color, .64); font-size: 12px; }
-.status-bar { border-top: 1px solid alpha(@window_fg_color, .08); padding: 13px 16px; min-height: 25px; }
+.sidebar-hint, .status-text, .muted { color: alpha(var(--window-fg-color), .64); font-size: 12px; }
+.status-bar { border-top: 1px solid alpha(var(--window-fg-color), .08); padding: 13px 16px; min-height: 25px; }
 .calendar-toolbar { padding: 16px 12px; min-height: 40px; }
 .range-controls { padding: 1px; }
 .range-title { font-size: 25px; font-weight: 800; letter-spacing: -.55px; }
 .today-button { padding: 0 12px; margin-left: 4px; }
-.view-switcher { background: alpha(@window_fg_color, .06); padding: 3px; border-radius: 8px; }
+.view-switcher { background: alpha(var(--window-fg-color), .06); padding: 3px; border-radius: 8px; }
 .view-button { padding: 0 13px; min-height: 29px; font-size: 12px; background: transparent; border-radius: 6px; }
-.view-button:hover { background: alpha(@window_fg_color, .07); }
-.view-button:checked { color: @dayhound_accent_text; background: alpha(@accent_bg_color, .24); font-weight: 750; }
-.calendar-body { border-top: 1px solid alpha(@window_fg_color, .10); }
-.day-header-row, .all-day-strip { border-bottom: 1px solid alpha(@window_fg_color, .10); }
-.day-heading { padding: 11px 11px 10px; border-left: 1px solid alpha(@window_fg_color, .09); }
-.day-heading.current-day, .month-cell.current-day { background: alpha(@accent_bg_color, .10); }
-.current-day .day-number, .current-day .weekday { color: @dayhound_accent_text; }
-.selected-day .day-number { color: @dayhound_accent_text; }
-.weekday, .month-weekday { font-weight: 700; font-size: 11px; color: alpha(@window_fg_color, .61); }
+.view-button:hover { background: alpha(var(--window-fg-color), .07); }
+.view-button:checked { color: var(--dayhound-selection-fg); background: var(--dayhound-selection); font-weight: 750; }
+.calendar-body { border-top: 1px solid alpha(var(--window-fg-color), .10); }
+.day-header-row, .all-day-strip { border-bottom: 1px solid alpha(var(--window-fg-color), .10); }
+.day-heading { padding: 11px 11px 10px; border-left: 1px solid alpha(var(--window-fg-color), .09); }
+.day-heading.current-day, .month-cell.current-day { background: alpha(var(--accent-bg-color), .10); }
+.current-day .day-number, .current-day .weekday { color: var(--dayhound-accent-text); }
+.selected-day .day-number { color: var(--dayhound-accent-text); }
+.weekday, .month-weekday { font-weight: 700; font-size: 11px; color: alpha(var(--window-fg-color), .61); }
 .day-number { font-size: 24px; font-weight: 750; }
-.weekend { background: alpha(@window_fg_color, .021); }
-.all-day-cell { border-left: 1px solid alpha(@window_fg_color, .09); padding: 4px 4px; min-height: 24px; }
-.all-day-caption { font-size: 10px; color: alpha(@window_fg_color, .64); padding-left: 9px; }
-.zone-caption { color: @dayhound_accent_text; font-size: 10px; font-weight: 750; }
-.ruler-group { background: alpha(@window_fg_color, .028); }
-.secondary-ruler .hour-label { color: @dayhound_accent_text; }
-.hour-label { font-size: 10px; color: alpha(@window_fg_color, .76); font-variant-numeric: tabular-nums; }
-.timeline-day { border-left: 1px solid alpha(@window_fg_color, .09); }
-.zone-transition { font-size: 9px; color: @dayhound_accent_text; }
+.weekend { background: alpha(var(--window-fg-color), .021); }
+.all-day-cell { border-left: 1px solid alpha(var(--window-fg-color), .09); padding: 4px 4px; min-height: 24px; }
+.all-day-caption { font-size: 10px; color: alpha(var(--window-fg-color), .64); padding-left: 9px; }
+.zone-caption { color: var(--dayhound-accent-text); font-size: 10px; font-weight: 750; }
+.ruler-group { background: alpha(var(--window-fg-color), .028); }
+.secondary-ruler .hour-label { color: var(--dayhound-accent-text); }
+.hour-label { font-size: 10px; color: alpha(var(--window-fg-color), .76); font-variant-numeric: tabular-nums; }
+.timeline-guides { color: var(--accent-bg-color); }
+.timeline-day { border-left: 1px solid alpha(var(--window-fg-color), .09); }
+.zone-transition { font-size: 9px; color: var(--dayhound-accent-text); }
 .event {
   box-shadow: none;
   border-radius: 5px;
   border: 0;
-  border-left: 3px solid @accent_bg_color;
+  border-left: 3px solid var(--accent-bg-color);
   font-size: 11px;
   min-height: 0;
   min-width: 0;
   padding: 0 4px;
-  color: @window_fg_color;
+  color: var(--window-fg-color);
 }
 .event-title { font-weight: 650; }
 .event-time { font-size: 10px; opacity: .75; font-variant-numeric: tabular-nums; }
 .event.declined { opacity: .55; }
 .month-weekday { padding: 9px; }
-.month-cell { border: 1px solid alpha(@window_fg_color, .06); padding: 3px 5px; }
-.outside-month { background: alpha(@window_fg_color, .024); }
+.month-cell { border: 1px solid alpha(var(--window-fg-color), .06); padding: 3px 5px; }
+.outside-month { background: alpha(var(--window-fg-color), .024); }
 .outside-month .month-number { opacity: .5; }
 .month-number, .overflow-button { min-height: 18px; min-width: 20px; padding: 0 5px; font-size: 11px; }
 .month-number { font-weight: 750; background: transparent; }
-.current-day .month-number { color: @dayhound_accent_text; background: alpha(@accent_bg_color, .16); }
-.overflow-button { color: @dayhound_accent_text; }
+.current-day .month-number { color: var(--dayhound-accent-text); background: alpha(var(--accent-bg-color), .16); }
+.overflow-button { color: var(--dayhound-accent-text); }
 .zone-popover { padding: 9px; }
 .attendee-row { padding: 8px 10px; }
 .attendee-name { font-weight: 650; }
